@@ -151,3 +151,17 @@ def test_trace_lot_matches_genealogy(kit, s1_run, genealogy):
 def test_other_tools_reject_bad_args(kit, name, args, match):
     with pytest.raises(ValueError, match=match):
         kit.call(name, **args)
+
+
+def test_tracer_line_count_matches_tool_calls(s1_run, genealogy, fab, tmp_path):
+    from fabtrace.agent.tools import Toolkit
+    from fabtrace.agent.trace import Tracer, read_trace
+
+    path = tmp_path / "trace.jsonl"
+    kit = Toolkit(s1_run[2], genealogy, fab.start_date, tracer=Tracer(path))
+    out = kit.call("commonality", pattern="Edge-Ring", window=[13, 18], top_k=3)
+    kit.call("contain", unit=out["ranking"][0]["unit"], pattern="Edge-Ring", window=[13, 18])
+    kit.call("trace_lot", lot_id=genealogy["lot_id"].iloc[0])
+    events = read_trace(path)
+    assert len(events) == 3
+    assert events[0]["summary"]["ranking"] == out["ranking"]
