@@ -2,6 +2,7 @@
 # fabtrace
 /data/
 /models/
+/git-file/
 .env
 .venv/
 __pycache__/
