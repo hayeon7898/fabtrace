@@ -45,6 +45,9 @@
   - 검증 노드는 보고서의 숫자(lift, q-value, 로트 수, 날짜)를 인용한 도구 출력과 대조한다. 어긋나면 보고서를 되돌려 다시 쓰게 한다.
   - 모든 도구 호출과 LLM 호출을 추적 기록으로 남긴다.
 - LLM 호출은 기록 후 재생(record and replay)할 수 있게 한다. CI는 API를 부르지 않고 기록으로 돈다.
+  - 재생 키는 요청 전체(모델, 시스템 프롬프트, 메시지, 도구 정의, 최대 토큰)의 해시다. 요청이 바뀌면 예외를 내고 다시 기록한다 (#56).
+  - 재생 기록은 테스트 입력이라 `tests/fixtures/llm/`에 커밋한다. 추적 기록은 실행 산출물이라 `results/traces/`에 두고 커밋하지 않는다.
+  - 추적 기록의 도구 이벤트에는 에이전트에게 준 요약을 남긴다. 실행 뒤에도 에이전트가 본 숫자를 확인할 수 있다.
 
 ### C. 과거 사례 검색
 
@@ -65,6 +68,8 @@
 | --- | --- |
 | `src/fabtrace/agent/tools.py` | 도구 계층 |
 | `src/fabtrace/agent/mcp_server.py` | 도구 계층의 MCP 서버 |
+| `src/fabtrace/agent/trace.py` | 도구 호출과 LLM 호출 추적 기록 |
+| `src/fabtrace/agent/llm.py` | LLM 클라이언트, 기록 후 재생 |
 | `src/fabtrace/agent/graph.py` | LangGraph 그래프와 하네스 노드 |
 | `src/fabtrace/agent/verify.py` | 보고서 숫자와 인용 검증 |
 | `src/fabtrace/agent/cases.py` | 사례 저장과 검색 |
@@ -106,6 +111,6 @@
 
 **방법**
 
-- 조건 네 가지를 같은 가상 팹과 같은 예측에 적용한다. LLM 모델과 온도는 고정하고, 조건마다 같은 호출 상한을 둔다.
+- 조건 네 가지를 같은 가상 팹과 같은 예측에 적용한다. LLM 모델은 고정하고, 조건마다 같은 호출 상한을 둔다. anthropic SDK 2.x는 온도를 받지 않으므로 온도는 고정할 수 없다 (#56).
 - 지표: 원인 집합 precision과 recall, 원인별 lot recall과 추가 보류 정상 로트, 지어낸 숫자 수, 인용 없는 주장 수, 도구 호출 수, 토큰 비용.
 - LLM 출력은 매번 달라질 수 있으므로, 조건마다 같은 시드를 3번 반복해 분산을 함께 보고한다.

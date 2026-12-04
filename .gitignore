@@ -2,6 +2,7 @@
 # fabtrace
 /data/
 /models/
+/results/traces/
 /git-file/
 .env
 .venv/

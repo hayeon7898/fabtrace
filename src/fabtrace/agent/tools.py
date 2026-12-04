@@ -10,15 +10,19 @@
   보류 로트를 합친다. 구간 웨이퍼가 지나지 않은 챔버는 기준 노출 기간이 없어 건너뛰고 skipped에 남긴다.
 - 요약과 원래 값: 에이전트에게는 요약(summary)만 돌려준다. 원래 값(raw)은 결과 저장소에 두고, 검증
   노드가 결과 ID로 꺼내 보고서 숫자를 대조한다. 요약의 숫자는 반올림하지 않는다.
+- 추적: tracer를 주면 call()을 거친 호출을 모두 기록한다. 인자 오류로 실패한 호출도 남긴다. 에이전트가
+  도구를 잘못 부르는 것도 E7에서 볼 지표이기 때문이다. 그래프와 MCP 서버는 call()로만 부른다.
 """
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import pandas as pd
 
+from fabtrace.agent.trace import Tracer
 from fabtrace.analysis import chamber_monitor
 from fabtrace.analysis.commonality import UNITS, analyze, window_population
 from fabtrace.analysis.containment import DEFAULT_BUFFER_HOURS
@@ -83,7 +87,8 @@ class Toolkit:
     TOOLS: tuple[str, ...] = ("monitor", "commonality", "exposure", "contain", "trace_lot")
 
     def __init__(self, predictions: pd.DataFrame, genealogy: pd.DataFrame, start_date: str,
-                 buffer_hours: float = DEFAULT_BUFFER_HOURS, store: ResultStore | None = None):
+                 buffer_hours: float = DEFAULT_BUFFER_HOURS, store: ResultStore | None = None,
+                 tracer: Tracer | None = None):
         if PRED_COL not in predictions.columns:
             raise ValueError(f"예측 컬럼 {PRED_COL}이 없음. 도구는 분류기 예측만 입력으로 받는다.")
         self.predictions = predictions[["wafer_id", PRED_COL]]  # 예측 외의 컬럼은 들여오지 않는다
@@ -91,11 +96,26 @@ class Toolkit:
         self.start_date = start_date
         self.buffer_hours = buffer_hours
         self.store = store if store is not None else ResultStore()
+        self.tracer = tracer
+        self._cached = False
 
     def call(self, name: str, **args) -> dict:
-        if name not in self.TOOLS:
-            raise ValueError(f"알 수 없는 도구 {name!r}. 가능한 값: {', '.join(self.TOOLS)}")
-        return getattr(self, name)(**args)
+        start = time.perf_counter()
+        self._cached = False
+        try:
+            if name not in self.TOOLS:
+                raise ValueError(f"알 수 없는 도구 {name!r}. 가능한 값: {', '.join(self.TOOLS)}")
+            out = getattr(self, name)(**args)
+        except Exception as e:
+            if self.tracer is not None:
+                self.tracer.tool(name, to_jsonable(args), error=f"{type(e).__name__}: {e}",
+                                 elapsed_s=time.perf_counter() - start)
+            raise
+        if self.tracer is not None:
+            summary = {k: v for k, v in out.items() if k != "result_id"}
+            self.tracer.tool(name, to_jsonable(args), result_id=out["result_id"], summary=summary,
+                             cached=self._cached, elapsed_s=time.perf_counter() - start)
+        return out
 
     # ------------------------------------------------------------------ 도구
     def monitor(self, patterns: list[str] | None = None, chamber: bool = False) -> dict:
@@ -269,7 +289,8 @@ class Toolkit:
     def _run(self, tool: str, args: dict, compute) -> dict:
         """args는 기본값을 채운 인자. compute()는 (raw, summary)를 돌려준다."""
         rid = result_id(tool, args)
-        if rid not in self.store:
+        self._cached = rid in self.store
+        if not self._cached:
             raw, summary = compute()
             self.store.put(ToolResult(rid, tool, args, to_jsonable(summary), raw))
         return self.store.get(rid).to_json()

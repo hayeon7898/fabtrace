@@ -81,3 +81,25 @@ def test_to_jsonable_converts_numpy_and_timestamps():
 
 def test_tools_module_does_not_import_langgraph():
     assert "langgraph" not in TOOLS_PY.read_text()
+
+
+def test_tracer_records_every_call_including_cached_and_errors():
+    from fabtrace.agent.trace import Tracer
+
+    tracer = Tracer()
+    kit = _kit()
+    kit.tracer = tracer
+    kit.call("echo", value=2)
+    kit.call("echo", value=2)
+    with pytest.raises(ValueError):
+        kit.call("nope", x=1)
+    with pytest.raises(TypeError):
+        kit.call("echo", wrong=1)
+
+    assert tracer.count("tool") == 4
+    first, second, unknown, bad = tracer.events
+    assert first["result_id"] == second["result_id"] and first["summary"] == {"value": 2}
+    assert (first["cached"], second["cached"]) == (False, True)
+    assert unknown["error"].startswith("ValueError") and unknown["result_id"] is None
+    assert bad["error"].startswith("TypeError") and bad["args"] == {"wrong": 1}
+    json.dumps(tracer.events)

@@ -151,3 +151,42 @@ def test_trace_lot_matches_genealogy(kit, s1_run, genealogy):
 def test_other_tools_reject_bad_args(kit, name, args, match):
     with pytest.raises(ValueError, match=match):
         kit.call(name, **args)
+
+
+def test_tracer_line_count_matches_tool_calls(s1_run, genealogy, fab, tmp_path):
+    from fabtrace.agent.tools import Toolkit
+    from fabtrace.agent.trace import Tracer, read_trace
+
+    path = tmp_path / "trace.jsonl"
+    kit = Toolkit(s1_run[2], genealogy, fab.start_date, tracer=Tracer(path))
+    out = kit.call("commonality", pattern="Edge-Ring", window=[13, 18], top_k=3)
+    kit.call("contain", unit=out["ranking"][0]["unit"], pattern="Edge-Ring", window=[13, 18])
+    kit.call("trace_lot", lot_id=genealogy["lot_id"].iloc[0])
+    events = read_trace(path)
+    assert len(events) == 3
+    assert events[0]["summary"]["ranking"] == out["ranking"]
+
+
+def test_one_trace_holds_tool_and_llm_calls(s1_run, genealogy, fab, tmp_path, monkeypatch):
+    """도구와 LLM이 추적 기록 하나를 같이 쓰면 줄 수가 두 호출 수의 합이다 (#56 완료 기준)."""
+    from fabtrace.agent.llm import Cassette, LLMClient, build_request, request_key
+    from fabtrace.agent.tools import Toolkit
+    from fabtrace.agent.trace import Tracer, read_trace
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    msgs = [{"role": "user", "content": "Edge-Ring 이상 구간을 조사하라"}]
+    cassette = Cassette(tmp_path / "c.json")
+    cassette.put(request_key(build_request("m", msgs)), build_request("m", msgs),
+                 {"content": [{"type": "text", "text": "commonality를 부른다"}], "usage": {}})
+    tracer = Tracer(tmp_path / "trace.jsonl")
+    kit = Toolkit(s1_run[2], genealogy, fab.start_date, tracer=tracer)
+    llm = LLMClient("replay", cassette, model="m", tracer=tracer)
+
+    llm.create(msgs)
+    kit.call("commonality", pattern="Edge-Ring", window=[13, 18])
+    kit.call("commonality", pattern="Edge-Ring", window=[13, 18])
+    llm.create(msgs)
+
+    events = read_trace(tmp_path / "trace.jsonl")
+    assert len(events) == tracer.count("tool") + tracer.count("llm") == 4
+    assert [e["kind"] for e in events] == ["llm", "tool", "tool", "llm"]
