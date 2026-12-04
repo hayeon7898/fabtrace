@@ -6,6 +6,8 @@
   예측은 pred_pattern 컬럼만 들여온다. 정답은 받지 않는다.
 - 결과 ID: 도구 이름과 기본값을 채운 인자로 정한다(예: commonality:3f2a9c). 같은 Toolkit에서 같은
   입력이면 같은 ID이고, 다시 부르면 저장된 결과를 돌려준다. 보고서의 주장은 이 ID를 인용한다.
+- 설비 단위: exposure와 contain은 챔버 기준 함수만 있으므로, 설비를 받으면 그 설비의 챔버마다 구해
+  보류 로트를 합친다. 구간 웨이퍼가 지나지 않은 챔버는 기준 노출 기간이 없어 건너뛰고 skipped에 남긴다.
 - 요약과 원래 값: 에이전트에게는 요약(summary)만 돌려준다. 원래 값(raw)은 결과 저장소에 두고, 검증
   노드가 결과 ID로 꺼내 보고서 숫자를 대조한다. 요약의 숫자는 반올림하지 않는다.
 """
@@ -18,13 +20,15 @@ from typing import Any
 import pandas as pd
 
 from fabtrace.analysis import chamber_monitor
-from fabtrace.analysis.commonality import UNITS, analyze
+from fabtrace.analysis.commonality import UNITS, analyze, window_population
 from fabtrace.analysis.containment import DEFAULT_BUFFER_HOURS
-from fabtrace.analysis.pipeline import DEFECT_PATTERNS
-from fabtrace.analysis.spc import PRED_COL, detect
+from fabtrace.analysis.exposure import estimate_exposure
+from fabtrace.analysis.pipeline import DEFECT_PATTERNS, contain_finding
+from fabtrace.analysis.spc import PRED_COL, detect, fab_out_days
 
 ID_HEX = 6
 DEFAULT_TOP_K = 10
+CONTAIN_METHODS = ("baseline", "exposure")
 
 
 def canonical_args(args: dict) -> str:
@@ -76,7 +80,7 @@ class ResultStore:
 class Toolkit:
     """팹 하나에 묶인 도구 모음. call(name, **args)은 JSON dict를 돌려준다."""
 
-    TOOLS: tuple[str, ...] = ("monitor", "commonality")
+    TOOLS: tuple[str, ...] = ("monitor", "commonality", "exposure", "contain", "trace_lot")
 
     def __init__(self, predictions: pd.DataFrame, genealogy: pd.DataFrame, start_date: str,
                  buffer_hours: float = DEFAULT_BUFFER_HOURS, store: ResultStore | None = None):
@@ -162,7 +166,106 @@ class Toolkit:
 
         return self._run("commonality", args, compute)
 
+    def exposure(self, unit: str, pattern: str, window: list[int]) -> dict:
+        """원인 후보(챔버나 설비)의 노출 기간. 여유 시간은 더하지 않는다 (exposure.estimate_exposure).
+
+        window는 원인을 찾은 공통성 분석 구간(팹 아웃 날짜)이다. 그 구간 웨이퍼가 챔버를 지난 시각이
+        기준 노출 기간이고, 챔버 자신의 통과 날짜별 관리도로 넓힌다.
+        """
+        _patterns([pattern])
+        chambers = self._chambers_of(unit)
+        args = {"unit": unit, "pattern": pattern, "window": _window(window)}
+
+        def compute():
+            pop = self._population(pattern, args["window"])
+            raw, rows, skipped = {}, [], []
+            for ch in chambers:
+                try:
+                    ex = estimate_exposure(pop, self.predictions, self.genealogy, ch, pattern, self.start_date)
+                except ValueError as e:
+                    skipped.append({"chamber": ch, "reason": str(e)})
+                    continue
+                raw[ch] = ex
+                rows.append({"chamber": ch, "method": ex.method, "anchor": list(ex.anchor),
+                             "chamber_runs": [list(r) for r in ex.runs],
+                             "selected_pass_days": list(ex.selected) if ex.selected else None,
+                             "start": ex.start, "end": ex.end})
+            return raw, {"unit": unit, "pattern": pattern, "window": args["window"],
+                         "exposures": rows, "skipped": skipped}
+
+        return self._run("exposure", args, compute)
+
+    def contain(self, unit: str, pattern: str, window: list[int], method: str = "exposure",
+                buffer_hours: float | None = None) -> dict:
+        """원인 후보(챔버나 설비)의 출하 보류 로트 (pipeline.contain_finding).
+
+        method: baseline은 구간 웨이퍼가 지난 시각, exposure는 챔버 관리도로 다시 잡은 노출 기간을 쓴다.
+        hold_start, hold_end는 여유 시간을 더한 추적 기간이다.
+        """
+        _patterns([pattern])
+        if method not in CONTAIN_METHODS:
+            raise ValueError(f"알 수 없는 격리 방법 {method!r}. 가능한 값: {', '.join(CONTAIN_METHODS)}")
+        chambers = self._chambers_of(unit)
+        buffer = float(self.buffer_hours if buffer_hours is None else buffer_hours)
+        args = {"unit": unit, "pattern": pattern, "window": _window(window), "method": method,
+                "buffer_hours": buffer}
+
+        def compute():
+            pop = self._population(pattern, args["window"])
+            raw, rows, skipped, lots = {}, [], [], set()
+            for ch in chambers:
+                try:
+                    c, ex = contain_finding(pop, self.predictions, self.genealogy, ch, pattern, self.start_date,
+                                            buffer, method)
+                except ValueError as e:
+                    skipped.append({"chamber": ch, "reason": str(e)})
+                    continue
+                raw[ch] = (c, ex)
+                lots |= set(c.lots)
+                rows.append({"chamber": ch, "hold_start": c.start, "hold_end": c.end,
+                             "lots": len(c.lots), "wafers": len(c.wafers)})
+            return raw, {"unit": unit, "pattern": pattern, "window": args["window"], "method": method,
+                         "buffer_hours": buffer, "n_lots": len(lots), "lots": sorted(lots),
+                         "per_chamber": rows, "skipped": skipped}
+
+        return self._run("contain", args, compute)
+
+    def trace_lot(self, lot_id: str) -> dict:
+        """로트 하나의 공정 이력(단계 순서대로)과 예측 패턴별 웨이퍼 수."""
+        rows = self.genealogy[self.genealogy["lot_id"] == lot_id]
+        if rows.empty:
+            raise ValueError(f"이력에 없는 로트 {lot_id!r}")
+        args = {"lot_id": lot_id}
+
+        def compute():
+            steps = []
+            for step, g in sorted(rows.groupby("step"), key=lambda kv: kv[1]["ts"].min()):
+                steps.append({"step": step, "tools": sorted(g["tool"].unique()),
+                              "chambers": g.groupby("chamber")["wafer_id"].nunique().to_dict(),
+                              "start": g["ts"].min(), "end": g["ts"].max()})
+            wafer_ids = rows["wafer_id"].unique()
+            preds = self.predictions[self.predictions["wafer_id"].isin(wafer_ids)]
+            out_days = fab_out_days(rows, self.start_date)
+            return rows, {"lot_id": lot_id, "wafers": len(wafer_ids), "steps": steps,
+                          "fab_out_days": [out_days.min(), out_days.max()],
+                          "pred_counts": preds[PRED_COL].value_counts().sort_index().to_dict()}
+
+        return self._run("trace_lot", args, compute)
+
     # ------------------------------------------------------------------ 내부
+    def _chambers_of(self, unit: str) -> list[str]:
+        """챔버 이름이면 그 챔버, 설비 이름이면 그 설비의 챔버들."""
+        g = self.genealogy
+        if (g["chamber"] == unit).any():
+            return [unit]
+        chambers = sorted(g.loc[g["tool"] == unit, "chamber"].unique())
+        if not chambers:
+            raise ValueError(f"이력에 없는 단위 {unit!r}")
+        return chambers
+
+    def _population(self, pattern: str, window: list[int]):
+        return window_population(self.predictions, self.genealogy, tuple(window), self.start_date, pattern)
+
     def _run(self, tool: str, args: dict, compute) -> dict:
         """args는 기본값을 채운 인자. compute()는 (raw, summary)를 돌려준다."""
         rid = result_id(tool, args)
