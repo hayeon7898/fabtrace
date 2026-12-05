@@ -13,7 +13,11 @@
   로트를 추가, 제외해 재개한다(check_decision). 노드는 상태만 읽고 써서, 재개할 때 다시 돌아도 부작용이 없다.
   멈추려면 체크포인터가 필요하다. 체크포인터는 인자로 받아, 여러 워커가 재개하는 환경에서는 공유
   체크포인터로 바꿔 끼운다.
-- 검증(#59)은 아직 통과 노드다. harness, cases 설정은 #59, #61에서 쓴다.
+- 검증(하네스): verify.py로 보고서의 인용과 숫자를 도구 출력과 대조한다. harness=True이면 위반을
+  submit_report 호출의 오류 결과로 돌려줘 다시 쓰게 하고(max_rewrites번까지), 그래도 근거 없는 원인이
+  남으면 코드가 그 원인을 내리고 "원인 미확정"으로 둔다. 숫자 위반은 표시만 한다. harness=False이면
+  검사만 하고 위반 수를 남긴다(E7 비교용). 검사 결과는 매번 verifications에 쌓인다.
+- cases 설정은 #61에서 쓴다.
 """
 
 import json
@@ -26,6 +30,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, interrupt
 
 from fabtrace.agent.tools import TOOL_SPECS, Toolkit
+from fabtrace.agent.verify import verify_report
 from fabtrace.analysis.pipeline import DEFECT_PATTERNS
 
 DEFAULT_MAX_TOOL_CALLS = 12
@@ -47,6 +52,11 @@ REPORT_PROMPT = """조사를 마친다. submit_report로 8D 보고서를 제출�
 - 보류 해제는 사람만 한다. 풀어도 된다고 보면 next_actions에 근거와 함께 적는다."""
 
 REPORT_TOOL = "submit_report"
+REWRITE_PROMPT = """보고서에 다음 문제가 있다. 도구 결과와 맞게 고쳐 submit_report로 다시 제출하라.
+- 숫자는 인용한 도구 결과에 있는 값만 쓴다.
+- 원인은 그 단위가 q < 0.05로 유의한 commonality 결과를 인용해야 한다. 그런 결과가 없으면 원인에서 빼고
+  cause_undetermined를 true로 한다.
+{violations}"""
 _CITED = {"type": "array", "items": {"type": "string"}, "description": "근거 도구 결과의 result_id"}
 REPORT_SPEC = {
     "name": REPORT_TOOL,
@@ -59,9 +69,12 @@ REPORT_SPEC = {
                 "pattern": {"type": "string", "enum": list(DEFECT_PATTERNS)},
                 "window": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
                            "description": "근거가 된 팹 아웃 날짜 구간"},
+                "lift": {"type": "number", "description": "인용한 공통성 분석에서 이 단위의 lift"},
+                "q": {"type": "number", "description": "인용한 공통성 분석에서 이 단위의 q-value"},
                 "statement": {"type": "string", "description": "원인 서술"},
-                "cited": _CITED},
-            "required": ["unit", "pattern", "window", "statement", "cited"]}},
+                "cited": {"type": "array", "items": {"type": "string"},
+                          "description": "근거 result_id. 이 단위가 q < 0.05로 유의한 commonality 결과를 포함해야 한다"}},
+            "required": ["unit", "pattern", "window", "lift", "q", "statement", "cited"]}},
         "cause_undetermined": {"type": "boolean", "description": "원인을 특정하지 못했으면 true"},
         "containment": {"type": "object", "properties": {
             "statement": {"type": "string", "description": "보류 범위와 이유"},
@@ -84,11 +97,14 @@ class AgentConfig:
     harness: bool = True                           # 인용 규칙과 검증 노드 (#59)
     cases: bool = False                            # 과거 사례 검색 (#61)
     max_tokens: int = 2048                         # LLM 응답 한 번의 최대 토큰
+    max_rewrites: int = 2                          # 검증 위반으로 보고서를 다시 쓰게 하는 최대 횟수
     auto_approve: bool = False                     # D3 제안을 사람 확인 없이 승인 (E7, 자동 실행)
 
     def __post_init__(self):
         if self.max_tool_calls < 1:
             raise ValueError("max_tool_calls는 1 이상")
+        if self.max_rewrites < 0:
+            raise ValueError("max_rewrites는 0 이상")
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -109,7 +125,11 @@ class InvestigationState(TypedDict, total=False):
     tool_calls: int              # D4 도구 호출 수
     stopped_by_cap: bool         # 상한에 닿아 D4가 끝났는지
     report: dict                 # submit_report 입력
-    verified: bool
+    verified: bool               # 마지막 검증에 위반이 없었는지
+    verification: dict           # 마지막 검증 결과 (verify.Verification.to_dict)
+    verifications: list[dict]    # 검증할 때마다의 결과. 첫 번째가 하네스 개입 전이다
+    rewrites: int                # 다시 쓰게 한 횟수
+    demoted_causes: list[dict]   # 근거가 없어 하네스가 내린 원인
 
 
 # ---------------------------------------------------------------------- D2, D3 (코드)
@@ -293,16 +313,26 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), che
                 "tool_calls": n, "stopped_by_cap": n >= cap}
 
     def report(state: InvestigationState) -> dict:
-        a = state.get("approval") or {}
-        approved_by = {"human": "사람 승인", "auto": "자동 승인"}.get(a.get("by"), "승인")
-        instruction = {"type": "text", "text": REPORT_PROMPT.format(n_approved=len(state["approved_lots"]),
-                                                                     approved_by=approved_by)}
         messages = list(state["messages"])
         last = messages[-1]
-        if last["role"] == "user":  # 도구 결과 뒤라면 같은 사용자 메시지에 붙인다
-            messages[-1] = {"role": "user", "content": _as_blocks(last["content"]) + [instruction]}
+        submitted = [u for u in _tool_uses(last) if u["name"] == REPORT_TOOL] if last["role"] == "assistant" else []
+        rewrites = state.get("rewrites", 0)
+        if submitted:  # 검증 위반으로 다시 쓰게 한다. 제출 호출에 오류 결과로 위반을 돌려준다
+            lines = "\n".join(f"- [{v['kind']}] {v['where']}: {v['detail']}"
+                              for v in state["verification"]["violations"])
+            messages.append({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": submitted[0]["id"], "is_error": True,
+                 "content": REWRITE_PROMPT.format(violations=lines)}]})
+            rewrites += 1
         else:
-            messages.append({"role": "user", "content": [instruction]})
+            a = state.get("approval") or {}
+            approved_by = {"human": "사람 승인", "auto": "자동 승인"}.get(a.get("by"), "승인")
+            instruction = {"type": "text", "text": REPORT_PROMPT.format(n_approved=len(state["approved_lots"]),
+                                                                         approved_by=approved_by)}
+            if last["role"] == "user":  # 도구 결과 뒤라면 같은 사용자 메시지에 붙인다
+                messages[-1] = {"role": "user", "content": _as_blocks(last["content"]) + [instruction]}
+            else:
+                messages.append({"role": "user", "content": [instruction]})
         resp = llm.create(messages, system=system, tools=TOOL_SPECS + [REPORT_SPEC], max_tokens=config.max_tokens,
                           tool_choice={"type": "tool", "name": REPORT_TOOL})
         uses = [u for u in _tool_uses({"content": resp["content"]}) if u["name"] == REPORT_TOOL]
@@ -310,11 +340,33 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), che
             raise RuntimeError(f"보고서 응답에 {REPORT_TOOL} 호출이 없음")
         report_input = uses[0]["input"]
         cited = (report_input.get("containment") or {}).get("cited") or []
-        return {"messages": messages + [{"role": "assistant", "content": resp["content"]}],
+        return {"messages": messages + [{"role": "assistant", "content": resp["content"]}], "rewrites": rewrites,
                 "report": report_input, "containment": final_containment(kit, state["approved_lots"], cited)}
 
     def verify(state: InvestigationState) -> dict:
-        return {"verified": True}  # 검증은 #59
+        c = state["containment"]
+        context = [len(state["proposed_lots"]), len(state["approved_lots"]), len(c["final_lots"]),
+                   len(c["added_lots"])]
+        v = verify_report(state["report"], kit.store, context)
+        out = {"verification": v.to_dict(), "verified": v.ok,
+               "verifications": state.get("verifications", []) + [v.to_dict()]}
+        if config.harness and not v.ok and not _will_rewrite(state, v.ok):
+            # 다시 쓰게 할 수 없으면 근거 없는 원인을 내린다. 숫자 위반은 표시만 한다
+            report = dict(state["report"])
+            causes = report.get("causes") or []
+            kept = [x for x, ok in zip(causes, v.cause_supported) if ok]
+            demoted = [x for x, ok in zip(causes, v.cause_supported) if not ok]
+            if demoted:
+                report["causes"] = kept
+                report["cause_undetermined"] = report.get("cause_undetermined", False) or not kept
+                out |= {"report": report, "demoted_causes": demoted}
+        return out
+
+    def _will_rewrite(state: InvestigationState, ok: bool) -> bool:
+        return config.harness and not ok and state.get("rewrites", 0) < config.max_rewrites
+
+    def after_verify(state: InvestigationState) -> str:
+        return "report" if _will_rewrite(state, state["verified"]) else END
 
     def after_agent(state: InvestigationState) -> str:
         return "tools" if _tool_uses(state["messages"][-1]) else "report"
@@ -333,7 +385,7 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), che
     g.add_conditional_edges("agent", after_agent, ["tools", "report"])
     g.add_conditional_edges("tools", after_tools, ["agent", "report"])
     g.add_edge("report", "verify")
-    g.add_edge("verify", END)
+    g.add_conditional_edges("verify", after_verify, ["report", END])
     return g.compile(checkpointer=checkpointer)
 
 
@@ -405,5 +457,5 @@ def run_investigation(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(
 
 
 def recursion_limit(config: AgentConfig) -> int:
-    """그래프 단계 상한. D4는 도구 호출 한 번에 에이전트와 도구 두 단계를 쓴다."""
-    return 2 * config.max_tool_calls + 20
+    """그래프 단계 상한. D4는 도구 호출 한 번에 에이전트와 도구 두 단계, 재작성은 보고서와 검증 두 단계를 쓴다."""
+    return 2 * config.max_tool_calls + 2 * config.max_rewrites + 20

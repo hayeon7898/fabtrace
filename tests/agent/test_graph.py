@@ -1,3 +1,4 @@
+import copy
 import inspect
 import json
 import sys
@@ -144,7 +145,7 @@ def test_trace_has_d2_d3_and_d4_tool_calls(s1_run, genealogy, fab, scripted, no_
 
 # ---------------------------------------------------------------------- 보고서
 REPORT = {"summary": "ETCH-03/B가 Edge-Ring 원인이다.",
-          "causes": [{"unit": "ETCH-03/B", "pattern": "Edge-Ring", "window": [13, 18],
+          "causes": [{"unit": "ETCH-03/B", "pattern": "Edge-Ring", "window": [13, 18], "lift": 3.42, "q": 1e-6,
                       "statement": "q < 0.05로 유의한 1위다.", "cited": ["commonality:abc123"]}],
           "cause_undetermined": False,
           "containment": {"statement": "승인 목록 유지", "cited": ["contain:def456"]},
@@ -153,8 +154,8 @@ REPORT = {"summary": "ETCH-03/B가 Edge-Ring 원인이다.",
 
 def test_report_is_submitted_with_forced_tool(kit, scripted, no_api):
     llm = scripted(scripted.text("ETCH-03/B가 원인이다."), report=REPORT)
-    out = run_investigation(kit, llm)
-    assert out["report"] == REPORT and out["verified"]
+    out = run_investigation(kit, llm, AgentConfig(harness=False))  # 가짜 결과 ID라 검증은 실패한다
+    assert out["report"] == REPORT and not out["verified"] and out["rewrites"] == 0
     last = llm.requests[-1]
     assert last["tool_choice"] == {"type": "tool", "name": REPORT_TOOL}
     assert last["tools"] == TOOL_SPECS + [REPORT_SPEC]
@@ -187,6 +188,88 @@ def test_report_without_submit_call_fails(kit, scripted, no_api):
 def test_report_spec_requires_citations():
     schema = REPORT_SPEC["input_schema"]
     assert set(schema["required"]) == {"summary", "causes", "cause_undetermined", "containment", "next_actions"}
-    assert "cited" in schema["properties"]["causes"]["items"]["required"]
+    assert {"cited", "lift", "q"} <= set(schema["properties"]["causes"]["items"]["required"])
     assert schema["properties"]["containment"]["required"] == ["statement", "cited"]
     assert "lots" not in schema["properties"]["containment"]["properties"]  # 보류 로트는 코드가 정한다
+
+
+# ---------------------------------------------------------------------- 하네스: 검증과 재작성
+def _good_report(kit, unit):
+    """같은 Toolkit으로 D3와 같은 호출을 다시 해 실제 결과 ID와 숫자로 보고서를 만든다."""
+    window = next(x["window"] for x in kit.call("monitor")["excursions"] if x["pattern"] == "Edge-Ring")
+    c = kit.call("commonality", pattern="Edge-Ring", window=window)
+    row = next(r for r in c["ranking"] if r["unit"] == unit)
+    return {"summary": f"원인은 {unit}다.",
+            "causes": [{"unit": unit, "pattern": "Edge-Ring", "window": window, "lift": row["lift"],
+                        "q": row["q"], "statement": f"lift {row['lift']:.2f}로 유의한 1위다.",
+                        "cited": [c["result_id"]]}],
+            "cause_undetermined": False, "containment": {"statement": "승인 목록을 유지한다.", "cited": []},
+            "next_actions": []}
+
+
+def _reports(*makers):
+    """보고서 요청마다 차례로 다른 보고서를 준다. 다 떨어지면 마지막 것을 반복한다."""
+    calls = []
+
+    def report(req):
+        calls.append(req)
+        return makers[min(len(calls), len(makers)) - 1]()
+    return report, calls
+
+
+def test_harness_rewrites_wrong_number_then_passes(kit, scripted, s1, no_api):
+    good = _good_report(kit, s1.chamber)
+    bad = copy.deepcopy(good)
+    bad["causes"][0]["lift"] += 0.5
+    report, calls = _reports(lambda: bad, lambda: good)
+    out = run_investigation(kit, scripted(scripted.text("끝"), report=report))
+    assert out["verified"] and out["rewrites"] == 1 and out["report"] == good
+    first, last = out["verifications"]
+    assert not first["ok"] and first["counts"]["fabricated_numbers"] == 1 and last["ok"]
+    # 두 번째 보고서 요청은 첫 제출 호출에 오류 결과로 위반을 돌려준다
+    (result,) = calls[1]["messages"][-1]["content"]
+    assert result["type"] == "tool_result" and result["is_error"] and "field_mismatch" in result["content"]
+    roles = [m["role"] for m in out["messages"]]
+    assert all(a != b for a, b in zip(roles, roles[1:]))
+
+
+def test_harness_demotes_unsupported_cause_after_max_rewrites(kit, scripted, s1, no_api):
+    good = _good_report(kit, s1.chamber)
+    bad = copy.deepcopy(good)
+    bad["causes"][0]["cited"] = []          # 인용 없는 원인
+    report, calls = _reports(lambda: bad)
+    out = run_investigation(kit, scripted(scripted.text("끝"), report=report), AgentConfig(max_rewrites=2))
+    assert len(calls) == 3 and out["rewrites"] == 2  # 처음 한 번과 다시 쓰기 두 번
+    assert not out["verified"]
+    assert out["report"]["causes"] == [] and out["report"]["cause_undetermined"]
+    assert out["demoted_causes"] == bad["causes"]
+    assert all(v["counts"]["uncited_claims"] == 1 for v in out["verifications"])
+
+
+def test_no_harness_only_records_violations(kit, scripted, s1, no_api):
+    good = _good_report(kit, s1.chamber)
+    bad = copy.deepcopy(good)
+    bad["causes"][0]["cited"] = []
+    bad["summary"] += " 불량률은 987배다."
+    report, calls = _reports(lambda: bad)
+    out = run_investigation(kit, scripted(scripted.text("끝"), report=report), AgentConfig(harness=False))
+    assert len(calls) == 1 and out["rewrites"] == 0 and "demoted_causes" not in out
+    assert out["report"] == bad and not out["verified"]
+    counts = out["verification"]["counts"]
+    # 인용을 지운 원인의 문장 속 숫자(3.42, 1위의 1)도 근거가 없어지고, 요약의 987은 지어낸 숫자다
+    assert counts["uncited_claims"] == 1 and counts["fabricated_numbers"] == 3
+
+
+def test_good_report_passes_without_rewrite(kit, scripted, s1, no_api):
+    good = _good_report(kit, s1.chamber)
+    report, calls = _reports(lambda: good)
+    out = run_investigation(kit, scripted(scripted.text("끝"), report=report))
+    assert out["verified"] and out["rewrites"] == 0 and len(calls) == 1 and len(out["verifications"]) == 1
+
+
+def test_zero_rewrites_demotes_immediately(kit, scripted, s1, no_api):
+    bad = copy.deepcopy(_good_report(kit, s1.chamber))
+    bad["causes"][0]["unit"] = "CLN-01/A"   # 유의하지 않은 단위를 원인으로
+    report, calls = _reports(lambda: bad)
+    out = run_investigation(kit, scripted(scripted.text("끝"), report=report), AgentConfig(max_rewrites=0))
+    assert len(calls) == 1 and out["report"]["causes"] == [] and out["demoted_causes"][0]["unit"] == "CLN-01/A"
