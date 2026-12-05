@@ -25,7 +25,7 @@ def kit(s1_run, genealogy, fab):
 
 
 REPORT_INPUT = {"summary": "원인을 특정하지 못했다.", "causes": [], "cause_undetermined": True,
-                "containment": {"lots": [], "statement": "보류 없음", "cited": []}, "next_actions": []}
+                "containment": {"statement": "승인 목록 유지", "cited": []}, "next_actions": []}
 
 
 class ScriptedLLM:
@@ -33,9 +33,10 @@ class ScriptedLLM:
 
     응답은 dict이거나, 요청(kwargs)을 받아 dict를 돌려주는 함수다. 받은 요청은 requests에 남는다.
     tool_choice로 보고서 제출을 강제한 요청에는 차례와 상관없이 report 응답(submit_report 호출)을 준다.
+    report도 dict이거나 요청을 받아 dict를 돌려주는 함수다.
     """
 
-    def __init__(self, *responses, report: dict | None = None):
+    def __init__(self, *responses, report=None):
         self.responses = list(responses)
         self.report = REPORT_INPUT if report is None else report
         self.requests = []
@@ -46,7 +47,8 @@ class ScriptedLLM:
                "max_tokens": max_tokens, "tool_choice": tool_choice}
         self.requests.append(req)
         if tool_choice and tool_choice.get("type") == "tool":
-            return self.call((tool_choice["name"], self.report))
+            report = self.report(req) if callable(self.report) else self.report
+            return self.call((tool_choice["name"], report))
         d4 = [r for r in self.requests if not r["tool_choice"]]
         resp = self.responses[min(len(d4), len(self.responses)) - 1]
         return resp(req) if callable(resp) else resp
