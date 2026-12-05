@@ -7,7 +7,9 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from fabtrace.agent.graph import AgentConfig, apply_decision, build_graph, check_decision, recursion_limit
+from fabtrace.agent.graph import (AgentConfig, Investigation, apply_decision, build_graph, check_decision,
+                                  recursion_limit)
+from fabtrace.agent.tools import Toolkit
 
 PROPOSED = ["L-0003", "L-0004", "L-0005"]
 KNOWN = {f"L-{i:04d}" for i in range(1, 11)}
@@ -94,3 +96,68 @@ def test_auto_approve_does_not_pause(kit, scripted, no_api):
     out = g.invoke({}, _cfg())
     assert out["approved_lots"] == out["proposed_lots"] and out["approval"]["by"] == "auto"
     assert not g.get_state(_cfg()).next
+
+
+# ---------------------------------------------------------------------- Investigation
+def test_investigation_approve_path(kit, scripted, no_api):
+    inv = Investigation(kit, scripted(scripted.text("끝")))
+    state = inv.start({"scenario": "s1", "seed": 42})
+    assert inv.pending["proposed_lots"] == state["proposed_lots"] and not inv.done
+    out = inv.resume({"action": "approve"})
+    assert inv.done and inv.pending is None
+    assert out["approved_lots"] == out["proposed_lots"] and out["report"]
+
+
+def test_investigation_modify_path(kit, scripted, no_api):
+    inv = Investigation(kit, scripted(scripted.text("끝")))
+    proposed = inv.start()["proposed_lots"]
+    out = inv.resume({"action": "modify", "remove": proposed[:1], "note": "재검사 완료"})
+    assert out["approved_lots"] == proposed[1:]
+    assert out["approval"] == {"action": "modify", "add": [], "remove": proposed[:1], "note": "재검사 완료",
+                               "by": "human"}
+
+
+def test_bad_decision_keeps_investigation_paused(kit, scripted, no_api):
+    inv = Investigation(kit, scripted(scripted.text("끝")))
+    inv.start()
+    with pytest.raises(ValueError, match="이력에 없는 로트"):
+        inv.resume({"action": "modify", "add": ["L-NOPE"]})
+    assert inv.pending is not None  # 고쳐서 다시 재개할 수 있다
+    assert inv.resume({"action": "approve"})["report"]
+
+
+def test_resume_and_start_misuse(kit, scripted, no_api):
+    inv = Investigation(kit, scripted(scripted.text("끝")))
+    with pytest.raises(RuntimeError, match="기다리고 있지 않다"):
+        inv.resume({"action": "approve"})
+    inv.start()
+    with pytest.raises(RuntimeError, match="이미 시작"):
+        inv.start()
+
+
+def test_auto_approve_investigation_finishes_in_start(kit, scripted, no_api):
+    inv = Investigation(kit, scripted(scripted.text("끝")), AgentConfig(auto_approve=True))
+    out = inv.start()
+    assert inv.done and out["approval"]["by"] == "auto"
+
+
+def test_other_worker_resumes_with_shared_checkpointer(s1_run, genealogy, fab, scripted, no_api):
+    """멈춘 조사를 그래프와 Toolkit을 새로 만든 쪽(다른 워커)이 같은 체크포인터와 조사 ID로 이어받는다."""
+    saver = InMemorySaver()  # 실제 분산 환경에서는 공유 체크포인터
+    kit1 = Toolkit(s1_run[2], genealogy, fab.start_date)
+    first = Investigation(kit1, scripted(scripted.text("끝")), checkpointer=saver)
+    paused = first.start({"scenario": "s1", "seed": 42})
+
+    kit2 = Toolkit(s1_run[2], genealogy, fab.start_date)  # 저장소가 빈 새 Toolkit
+    llm2 = scripted(scripted.text("끝"))
+    second = Investigation(kit2, llm2, checkpointer=saver, thread_id=first.thread_id)
+    assert second.pending["proposed_lots"] == paused["proposed_lots"]
+    assert second.state["fab"] == {"scenario": "s1", "seed": 42}
+    out = second.resume({"action": "approve"})
+    assert second.done and out["report"] and len(llm2.requests) == 2
+
+    # 앞 워커가 만든 결과 ID는 새 저장소에 없지만, 같은 인자로 다시 부르면 같은 ID가 나온다
+    p = next(x for x in paused["proposal"] if x["unit"])
+    assert p["commonality_id"] not in kit2.store
+    again = kit2.call("commonality", pattern=p["pattern"], window=p["window"])
+    assert again["result_id"] == p["commonality_id"]

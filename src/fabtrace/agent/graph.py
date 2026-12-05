@@ -17,11 +17,13 @@
 """
 
 import json
+import uuid
 from dataclasses import asdict, dataclass, replace
 from typing import Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command, interrupt
 
 from fabtrace.agent.tools import TOOL_SPECS, Toolkit
 from fabtrace.analysis.pipeline import DEFECT_PATTERNS
@@ -299,6 +301,61 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), che
 
 def _as_blocks(content) -> list[dict]:
     return content if isinstance(content, list) else [{"type": "text", "text": content}]
+
+
+class Investigation:
+    """조사 하나. start()로 시작해 D3에서 멈추면 pending에 승인 요청이 있고, resume(decision)으로 이어간다.
+
+    - thread_id가 조사 ID다. 같은 체크포인터와 thread_id로 Investigation을 새로 만들면 멈춘 조사를 이어받는다.
+      다른 워커가 이어받는 상황이 이것이다. 그 워커는 fab 정보로 팹 데이터를 다시 불러와 Toolkit을 만든다.
+    - 이어받은 Toolkit의 결과 저장소는 비어 있다. 결과 ID는 인자로 정해지므로 같은 호출을 다시 하면 같은
+      ID가 나오지만, 앞 워커의 결과를 저장소에서 바로 꺼낼 수는 없다. 공유 저장소는 백로그로 남긴다.
+    - 체크포인터 기본값은 메모리다. 프로세스 밖에 남기려면 공유 체크포인터(Postgres 등)를 넘긴다.
+    """
+
+    def __init__(self, kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), checkpointer=None,
+                 thread_id: str | None = None):
+        self.kit, self.config = kit, config
+        self.checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
+        self.thread_id = thread_id or uuid.uuid4().hex
+        self.graph = build_graph(kit, llm, config, self.checkpointer)
+        self._run_config = {"configurable": {"thread_id": self.thread_id},
+                            "recursion_limit": recursion_limit(config)}
+
+    def start(self, fab: dict | None = None) -> InvestigationState:
+        if self._snapshot().values:
+            raise RuntimeError(f"조사 {self.thread_id}는 이미 시작했다. 이어가려면 resume()")
+        self.graph.invoke({"fab": fab or {}}, self._run_config)
+        return self.state
+
+    def resume(self, decision: dict) -> InvestigationState:
+        """D3 승인 결정으로 이어간다. 결정이 잘못되면 ValueError를 내고 조사는 멈춘 채로 남는다."""
+        request = self.pending
+        if request is None:
+            raise RuntimeError(f"조사 {self.thread_id}는 승인을 기다리고 있지 않다")
+        decision = check_decision(decision, request["proposed_lots"], set(self.kit.genealogy["lot_id"]))
+        self.graph.invoke(Command(resume=decision), self._run_config)
+        return self.state
+
+    @property
+    def pending(self) -> dict | None:
+        """승인을 기다리면 승인 요청(approval_request), 아니면 None."""
+        for task in self._snapshot().tasks:
+            for intr in task.interrupts:
+                return intr.value
+        return None
+
+    @property
+    def done(self) -> bool:
+        snap = self._snapshot()
+        return bool(snap.values) and not snap.next
+
+    @property
+    def state(self) -> InvestigationState:
+        return self._snapshot().values
+
+    def _snapshot(self):
+        return self.graph.get_state(self._run_config)
 
 
 def run_investigation(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(),
