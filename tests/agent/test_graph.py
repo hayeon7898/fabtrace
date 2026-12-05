@@ -144,7 +144,7 @@ def test_trace_has_d2_d3_and_d4_tool_calls(s1_run, genealogy, fab, scripted, no_
 
 # ---------------------------------------------------------------------- 보고서
 REPORT = {"summary": "ETCH-03/B가 Edge-Ring 원인이다.",
-          "causes": [{"unit": "ETCH-03/B", "pattern": "Edge-Ring", "window": [13, 18],
+          "causes": [{"unit": "ETCH-03/B", "pattern": "Edge-Ring", "window": [13, 18], "lift": 3.42, "q": 1e-6,
                       "statement": "q < 0.05로 유의한 1위다.", "cited": ["commonality:abc123"]}],
           "cause_undetermined": False,
           "containment": {"statement": "승인 목록 유지", "cited": ["contain:def456"]},
@@ -187,6 +187,6 @@ def test_report_without_submit_call_fails(kit, scripted, no_api):
 def test_report_spec_requires_citations():
     schema = REPORT_SPEC["input_schema"]
     assert set(schema["required"]) == {"summary", "causes", "cause_undetermined", "containment", "next_actions"}
-    assert "cited" in schema["properties"]["causes"]["items"]["required"]
+    assert {"cited", "lift", "q"} <= set(schema["properties"]["causes"]["items"]["required"])
     assert schema["properties"]["containment"]["required"] == ["statement", "cited"]
     assert "lots" not in schema["properties"]["containment"]["properties"]  # 보류 로트는 코드가 정한다
