@@ -14,6 +14,8 @@
 from dataclasses import asdict, dataclass
 from typing import TypedDict
 
+from fabtrace.agent.tools import Toolkit
+
 DEFAULT_MAX_TOOL_CALLS = 12
 
 
@@ -45,3 +47,40 @@ class InvestigationState(TypedDict, total=False):
     stopped_by_cap: bool         # 상한에 닿아 D4가 끝났는지
     report: dict                 # submit_report 입력
     verified: bool
+
+
+# ---------------------------------------------------------------------- D2, D3 (코드)
+def describe_problem(kit: Toolkit) -> dict:
+    """D2: 공장 전체 관리도의 이상 구간으로 문제를 기술한다."""
+    out = kit.call("monitor")
+    excursions = out["excursions"]
+    if not excursions:
+        lines = ["공장 전체 관리도에서 이상 구간이 없다."]
+    else:
+        lines = ["공장 전체 관리도에서 다음 이상 구간이 나왔다."]
+        for x in excursions:
+            s, e = x["window"]
+            lines.append(f"- {x['pattern']}: 팹 아웃 {s}~{e}일, 웨이퍼 {x['wafers']}장 중 불량 {x['defects']}장, "
+                         f"하루 최대 불량률 {x['max_p']:.3f} (중심선 {x['center']:.3f})")
+    lines.append(f"근거: {out['result_id']}")
+    return {"problem": "\n".join(lines), "excursions": excursions, "monitor_id": out["result_id"]}
+
+
+def propose_containment(kit: Toolkit, excursions: list[dict]) -> dict:
+    """D3 제안: 이상 구간마다 유의한 1위 챔버를 원인 후보로 보고 그 보류 로트를 제안한다.
+
+    고정 파이프라인과 같은 규칙이다(노출 기간은 exposure 방법). 유의한 챔버가 없으면 보류하지 않는다.
+    """
+    proposal, lots = [], set()
+    for x in excursions:
+        pattern, window = x["pattern"], x["window"]
+        c = kit.call("commonality", pattern=pattern, window=window)
+        entry = {"pattern": pattern, "window": window, "unit": None, "commonality_id": c["result_id"],
+                 "contain_id": None, "lots": []}
+        if c["significant"]:
+            unit = c["significant"][0]
+            k = kit.call("contain", unit=unit, pattern=pattern, window=window)
+            entry |= {"unit": unit, "contain_id": k["result_id"], "lots": k["lots"]}
+            lots |= set(k["lots"])
+        proposal.append(entry)
+    return {"proposal": proposal, "proposed_lots": sorted(lots)}
