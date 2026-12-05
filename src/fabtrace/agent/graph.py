@@ -7,7 +7,8 @@
 - D4는 에이전트 노드와 도구 노드가 조건 간선으로 돈다. 도구 호출 한 번이 그래프 한 단계라 단계마다
   체크포인트가 남는다. 에이전트가 도구를 부르지 않으면 끝나고, 호출 수가 상한에 닿으면 보고서로 간다.
 - 에이전트가 도구를 잘못 부르면 오류를 도구 결과(is_error)로 돌려주고 계속한다. 잘못된 호출도 상한에 든다.
-- 보고서는 submit_report 도구를 tool_choice로 강제해 스키마대로 받는다.
+- 보고서는 submit_report 도구를 tool_choice로 강제해 스키마대로 받는다. 원인마다 인용 결과 ID가 필드로
+  있어 검증 노드(#59)가 바로 읽는다. 숫자 필드는 #59에서 더한다.
 - D3 승인(#58)과 검증(#59)은 아직 통과 노드다. harness, cases 설정은 #59, #61에서 쓴다.
 """
 
@@ -18,6 +19,7 @@ from typing import Protocol, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from fabtrace.agent.tools import TOOL_SPECS, Toolkit
+from fabtrace.analysis.pipeline import DEFECT_PATTERNS
 
 DEFAULT_MAX_TOOL_CALLS = 12
 
@@ -29,6 +31,37 @@ SYSTEM_PROMPT = """너는 반도체 팹의 품질 엔지니어(QE)로 8D 조사�
 - 도구는 최대 {max_tool_calls}번 부를 수 있다."""
 
 CAP_MESSAGE = "도구 호출 상한({max_tool_calls}번)에 닿아 실행하지 않았다."
+
+REPORT_PROMPT = """조사를 마친다. submit_report로 8D 보고서를 제출하라.
+- 숫자와 근거는 도구 결과에서만 가져오고, 주장마다 근거 result_id를 cited에 적는다.
+- 원인을 특정하지 못했으면 causes를 비우고 cause_undetermined를 true로 한다.
+- D3에서 승인된 보류 로트는 {n_approved}개다. 조사 결과로 보류 목록을 바꿨다면 그 근거 result_id를 적는다."""
+
+REPORT_TOOL = "submit_report"
+_CITED = {"type": "array", "items": {"type": "string"}, "description": "근거 도구 결과의 result_id"}
+REPORT_SPEC = {
+    "name": REPORT_TOOL,
+    "description": "8D 조사 보고서를 제출한다.",
+    "input_schema": {"type": "object", "properties": {
+        "summary": {"type": "string", "description": "조사 결과 요약 두세 문장"},
+        "causes": {"type": "array", "description": "특정한 원인. 없으면 빈 목록", "items": {
+            "type": "object", "properties": {
+                "unit": {"type": "string", "description": "원인 챔버나 설비"},
+                "pattern": {"type": "string", "enum": list(DEFECT_PATTERNS)},
+                "window": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+                           "description": "근거가 된 팹 아웃 날짜 구간"},
+                "statement": {"type": "string", "description": "원인 서술"},
+                "cited": _CITED},
+            "required": ["unit", "pattern", "window", "statement", "cited"]}},
+        "cause_undetermined": {"type": "boolean", "description": "원인을 특정하지 못했으면 true"},
+        "containment": {"type": "object", "properties": {
+            "lots": {"type": "array", "items": {"type": "string"}, "description": "최종 보류 로트"},
+            "statement": {"type": "string", "description": "보류 범위와 이유"},
+            "cited": _CITED},
+            "required": ["lots", "statement", "cited"]},
+        "next_actions": {"type": "array", "items": {"type": "string"}, "description": "다음 행동"}},
+        "required": ["summary", "causes", "cause_undetermined", "containment", "next_actions"]},
+}
 
 
 class LLM(Protocol):
@@ -165,7 +198,20 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig()):
                 "tool_calls": n, "stopped_by_cap": n >= cap}
 
     def report(state: InvestigationState) -> dict:
-        return {}  # 보고서 작성은 다음 단계
+        instruction = {"type": "text", "text": REPORT_PROMPT.format(n_approved=len(state["approved_lots"]))}
+        messages = list(state["messages"])
+        last = messages[-1]
+        if last["role"] == "user":  # 도구 결과 뒤라면 같은 사용자 메시지에 붙인다
+            messages[-1] = {"role": "user", "content": _as_blocks(last["content"]) + [instruction]}
+        else:
+            messages.append({"role": "user", "content": [instruction]})
+        resp = llm.create(messages, system=system, tools=TOOL_SPECS + [REPORT_SPEC], max_tokens=config.max_tokens,
+                          tool_choice={"type": "tool", "name": REPORT_TOOL})
+        uses = [u for u in _tool_uses({"content": resp["content"]}) if u["name"] == REPORT_TOOL]
+        if not uses:
+            raise RuntimeError(f"보고서 응답에 {REPORT_TOOL} 호출이 없음")
+        return {"messages": messages + [{"role": "assistant", "content": resp["content"]}],
+                "report": uses[0]["input"]}
 
     def verify(state: InvestigationState) -> dict:
         return {"verified": True}  # 검증은 #59
@@ -189,6 +235,15 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig()):
     g.add_edge("report", "verify")
     g.add_edge("verify", END)
     return g.compile()
+
+
+def _as_blocks(content) -> list[dict]:
+    return content if isinstance(content, list) else [{"type": "text", "text": content}]
+
+
+def run_investigation(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig()) -> InvestigationState:
+    """조사 하나를 끝까지 돌려 마지막 상태를 돌려준다."""
+    return build_graph(kit, llm, config).invoke({}, config={"recursion_limit": recursion_limit(config)})
 
 
 def recursion_limit(config: AgentConfig) -> int:

@@ -4,8 +4,8 @@ import sys
 
 import pytest
 
-from fabtrace.agent.graph import (CAP_MESSAGE, AgentConfig, build_graph, describe_problem, propose_containment,
-                                  recursion_limit)
+from fabtrace.agent.graph import (CAP_MESSAGE, REPORT_SPEC, REPORT_TOOL, AgentConfig, build_graph,
+                                  describe_problem, propose_containment, recursion_limit, run_investigation)
 from fabtrace.agent.tools import TOOL_SPECS, Toolkit
 from fabtrace.agent.trace import Tracer
 
@@ -80,7 +80,7 @@ def test_d4_ends_when_agent_stops_calling_tools(kit, scripted, no_api):
     out = run(kit, llm)
     assert out["tool_calls"] == 0 and not out["stopped_by_cap"] and out["verified"]
     assert out["approved_lots"] == out["proposed_lots"] and out["proposed_lots"]
-    assert [m["role"] for m in out["messages"]] == ["user", "assistant"]
+    assert [m["role"] for m in out["messages"]] == ["user", "assistant", "user", "assistant"]  # D4, 보고서
     first = llm.requests[0]
     assert first["tools"] == TOOL_SPECS and "최대 12번" in first["system"]
     assert "[D2 문제 기술]" in first["messages"][0]["content"] and out["monitor_id"] in first["messages"][0]["content"]
@@ -91,9 +91,9 @@ def test_d4_loops_until_cap_then_reports(kit, scripted, no_api):
     llm.responses = [lambda req: llm.call(("commonality", EDGE | {"unit": "tool"}))]
     out = run(kit, llm, AgentConfig(max_tool_calls=3))
     assert out["tool_calls"] == 3 and out["stopped_by_cap"]
-    assert len(llm.requests) == 3  # 상한에 닿으면 에이전트를 다시 부르지 않는다
+    assert len(llm.d4_requests) == 3  # 상한에 닿으면 에이전트를 다시 부르지 않는다
     roles = [m["role"] for m in out["messages"]]
-    assert roles == ["user"] + ["assistant", "user"] * 3
+    assert roles == ["user"] + ["assistant", "user"] * 3 + ["assistant"]  # 마지막은 보고서
     for m in out["messages"][2::2]:
         (r,) = _results(m)
         assert not r.get("is_error") and json.loads(r["content"])["unit"] == "tool"
@@ -103,7 +103,7 @@ def test_calls_beyond_cap_in_one_turn_get_error_results(kit, scripted, no_api):
     llm = scripted()
     llm.responses = [llm.call(("monitor", {}), ("trace_lot", {"lot_id": "L-0001"}), ("monitor", {"chamber": True}))]
     out = run(kit, llm, AgentConfig(max_tool_calls=2))
-    results = _results(out["messages"][-1])
+    results = _results(out["messages"][-2])
     assert len(results) == 3  # 모든 tool_use에 결과가 있다
     assert results[2]["is_error"] and results[2]["content"] == CAP_MESSAGE.format(max_tool_calls=2)
     assert out["tool_calls"] == 2 and out["stopped_by_cap"]
@@ -139,3 +139,53 @@ def test_trace_has_d2_d3_and_d4_tool_calls(s1_run, genealogy, fab, scripted, no_
     n_d3 = sum(1 + (p["unit"] is not None) for p in out["proposal"])
     assert tracer.count("tool") == 1 + n_d3 + out["tool_calls"]
     assert tracer.events[0]["tool"] == "monitor"
+
+
+
+# ---------------------------------------------------------------------- 보고서
+REPORT = {"summary": "ETCH-03/B가 Edge-Ring 원인이다.",
+          "causes": [{"unit": "ETCH-03/B", "pattern": "Edge-Ring", "window": [13, 18],
+                      "statement": "q < 0.05로 유의한 1위다.", "cited": ["commonality:abc123"]}],
+          "cause_undetermined": False,
+          "containment": {"lots": ["L-0001"], "statement": "승인 목록 유지", "cited": ["contain:def456"]},
+          "next_actions": ["ETCH-03/B 점검"]}
+
+
+def test_report_is_submitted_with_forced_tool(kit, scripted, no_api):
+    llm = scripted(scripted.text("ETCH-03/B가 원인이다."), report=REPORT)
+    out = run_investigation(kit, llm)
+    assert out["report"] == REPORT and out["verified"]
+    last = llm.requests[-1]
+    assert last["tool_choice"] == {"type": "tool", "name": REPORT_TOOL}
+    assert last["tools"] == TOOL_SPECS + [REPORT_SPEC]
+    # 텍스트 응답 뒤에는 새 사용자 메시지로 보고서를 요청한다
+    assert [m["role"] for m in last["messages"]] == ["user", "assistant", "user"]
+    assert f"승인된 보류 로트는 {len(out['approved_lots'])}개" in last["messages"][-1]["content"][0]["text"]
+    assert out["messages"][-1]["role"] == "assistant"
+
+
+def test_report_after_cap_joins_tool_results_message(kit, scripted, no_api):
+    llm = scripted()
+    llm.responses = [lambda req: llm.call(("monitor", {}))]
+    run_investigation(kit, llm, AgentConfig(max_tool_calls=1))
+    msgs = llm.requests[-1]["messages"]
+    roles = [m["role"] for m in msgs]
+    assert all(a != b for a, b in zip(roles, roles[1:]))  # 같은 역할이 이어지지 않는다
+    blocks = msgs[-1]["content"]
+    assert blocks[0]["type"] == "tool_result" and blocks[-1]["type"] == "text"
+
+
+def test_report_without_submit_call_fails(kit, scripted, no_api):
+    class NoReport(scripted):
+        def create(self, *a, tool_choice=None, **k):
+            return self.text("보고서 대신 텍스트") if tool_choice else super().create(*a, tool_choice=tool_choice, **k)
+
+    with pytest.raises(RuntimeError, match=REPORT_TOOL):
+        run_investigation(kit, NoReport(scripted.text("끝")))
+
+
+def test_report_spec_requires_citations():
+    schema = REPORT_SPEC["input_schema"]
+    assert set(schema["required"]) == {"summary", "causes", "cause_undetermined", "containment", "next_actions"}
+    assert "cited" in schema["properties"]["causes"]["items"]["required"]
+    assert "cited" in schema["properties"]["containment"]["required"]

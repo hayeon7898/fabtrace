@@ -24,14 +24,20 @@ def kit(s1_run, genealogy, fab):
     return Toolkit(s1_run[2], genealogy, fab.start_date)
 
 
+REPORT_INPUT = {"summary": "원인을 특정하지 못했다.", "causes": [], "cause_undetermined": True,
+                "containment": {"lots": [], "statement": "보류 없음", "cited": []}, "next_actions": []}
+
+
 class ScriptedLLM:
     """정해진 응답을 차례로 돌려주는 가짜 LLM. 응답이 다 떨어지면 마지막 응답을 반복한다.
 
     응답은 dict이거나, 요청(kwargs)을 받아 dict를 돌려주는 함수다. 받은 요청은 requests에 남는다.
+    tool_choice로 보고서 제출을 강제한 요청에는 차례와 상관없이 report 응답(submit_report 호출)을 준다.
     """
 
-    def __init__(self, *responses):
+    def __init__(self, *responses, report: dict | None = None):
         self.responses = list(responses)
+        self.report = REPORT_INPUT if report is None else report
         self.requests = []
         self._ids = 0
 
@@ -39,9 +45,15 @@ class ScriptedLLM:
         req = {"messages": [dict(m) for m in messages], "system": system, "tools": tools,
                "max_tokens": max_tokens, "tool_choice": tool_choice}
         self.requests.append(req)
-        i = min(len(self.requests) - 1, len(self.responses) - 1)
-        resp = self.responses[i]
+        if tool_choice and tool_choice.get("type") == "tool":
+            return self.call((tool_choice["name"], self.report))
+        d4 = [r for r in self.requests if not r["tool_choice"]]
+        resp = self.responses[min(len(d4), len(self.responses)) - 1]
         return resp(req) if callable(resp) else resp
+
+    @property
+    def d4_requests(self) -> list[dict]:
+        return [r for r in self.requests if not r["tool_choice"]]
 
     # 응답 만들기
     @staticmethod
