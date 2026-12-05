@@ -147,7 +147,7 @@ REPORT = {"summary": "ETCH-03/B가 Edge-Ring 원인이다.",
           "causes": [{"unit": "ETCH-03/B", "pattern": "Edge-Ring", "window": [13, 18],
                       "statement": "q < 0.05로 유의한 1위다.", "cited": ["commonality:abc123"]}],
           "cause_undetermined": False,
-          "containment": {"lots": ["L-0001"], "statement": "승인 목록 유지", "cited": ["contain:def456"]},
+          "containment": {"statement": "승인 목록 유지", "cited": ["contain:def456"]},
           "next_actions": ["ETCH-03/B 점검"]}
 
 
@@ -160,7 +160,7 @@ def test_report_is_submitted_with_forced_tool(kit, scripted, no_api):
     assert last["tools"] == TOOL_SPECS + [REPORT_SPEC]
     # 텍스트 응답 뒤에는 새 사용자 메시지로 보고서를 요청한다
     assert [m["role"] for m in last["messages"]] == ["user", "assistant", "user"]
-    assert f"승인된 보류 로트는 {len(out['approved_lots'])}개" in last["messages"][-1]["content"][0]["text"]
+    assert f"승인된 보류 로트는 {len(out['approved_lots'])}개다(자동 승인)" in last["messages"][-1]["content"][0]["text"]
     assert out["messages"][-1]["role"] == "assistant"
 
 
@@ -188,4 +188,5 @@ def test_report_spec_requires_citations():
     schema = REPORT_SPEC["input_schema"]
     assert set(schema["required"]) == {"summary", "causes", "cause_undetermined", "containment", "next_actions"}
     assert "cited" in schema["properties"]["causes"]["items"]["required"]
-    assert "cited" in schema["properties"]["containment"]["required"]
+    assert schema["properties"]["containment"]["required"] == ["statement", "cited"]
+    assert "lots" not in schema["properties"]["containment"]["properties"]  # 보류 로트는 코드가 정한다

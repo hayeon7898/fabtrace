@@ -42,7 +42,9 @@ CAP_MESSAGE = "도구 호출 상한({max_tool_calls}번)에 닿아 실행하지 
 REPORT_PROMPT = """조사를 마친다. submit_report로 8D 보고서를 제출하라.
 - 숫자와 근거는 도구 결과에서만 가져오고, 주장마다 근거 result_id를 cited에 적는다.
 - 원인을 특정하지 못했으면 causes를 비우고 cause_undetermined를 true로 한다.
-- D3에서 승인된 보류 로트는 {n_approved}개다. 조사 결과로 보류 목록을 바꿨다면 그 근거 result_id를 적는다."""
+- D3에서 승인된 보류 로트는 {n_approved}개다({approved_by}). 최종 보류 목록은 승인 목록에 containment.cited로
+  인용한 contain 결과의 로트를 더해 정해진다. 보류를 더할 근거가 있으면 그 contain result_id를 인용한다.
+- 보류 해제는 사람만 한다. 풀어도 된다고 보면 next_actions에 근거와 함께 적는다."""
 
 REPORT_TOOL = "submit_report"
 _CITED = {"type": "array", "items": {"type": "string"}, "description": "근거 도구 결과의 result_id"}
@@ -62,10 +64,10 @@ REPORT_SPEC = {
             "required": ["unit", "pattern", "window", "statement", "cited"]}},
         "cause_undetermined": {"type": "boolean", "description": "원인을 특정하지 못했으면 true"},
         "containment": {"type": "object", "properties": {
-            "lots": {"type": "array", "items": {"type": "string"}, "description": "최종 보류 로트"},
             "statement": {"type": "string", "description": "보류 범위와 이유"},
-            "cited": _CITED},
-            "required": ["lots", "statement", "cited"]},
+            "cited": {"type": "array", "items": {"type": "string"},
+                      "description": "근거 result_id. 여기 인용한 contain 결과의 로트가 승인 목록에 더해진다"}},
+            "required": ["statement", "cited"]},
         "next_actions": {"type": "array", "items": {"type": "string"}, "description": "다음 행동"}},
         "required": ["summary", "causes", "cause_undetermined", "containment", "next_actions"]},
 }
@@ -102,6 +104,7 @@ class InvestigationState(TypedDict, total=False):
     proposed_lots: list[str]
     approved_lots: list[str]     # D3 승인 후 확정된 보류 로트
     approval: dict               # 승인 결정 (action, add, remove, note, by)
+    containment: dict            # 최종 보류 (final_lots, added_lots, added_from, ignored_cited)
     messages: list[dict]         # D4 대화 (Anthropic 메시지 형식)
     tool_calls: int              # D4 도구 호출 수
     stopped_by_cap: bool         # 상한에 닿아 D4가 끝났는지
@@ -158,7 +161,7 @@ def d4_brief(state: InvestigationState) -> str:
         else:
             lines.append(f"- {p['pattern']} {s}~{e}일: 원인 후보 {p['unit']} ({p['commonality_id']}), "
                          f"보류 로트 {len(p['lots'])}개 ({p['contain_id']})")
-    lines += [f"승인된 보류 로트: {len(state.get('approved_lots', []))}개", "",
+    lines += _approval_lines(state) + ["",
               "D4 원인 조사를 시작하라. 첫 분석 결과가 충분한지 보고, 필요하면 다른 단위, 다른 구간, "
               "제외 분석, 노출 기간, 로트 이력을 확인하라."]
     return "\n".join(lines)
@@ -205,6 +208,36 @@ def approval_request(state: InvestigationState) -> dict:
     """멈출 때 사람에게 보여 줄 값. JSON으로 바꿀 수 있어야 한다."""
     return {"stage": "d3_approval", "problem": state["problem"], "proposal": state["proposal"],
             "proposed_lots": state["proposed_lots"]}
+
+
+def _approval_lines(state: InvestigationState) -> list[str]:
+    a = state.get("approval") or {}
+    who = {"human": "사람 승인", "auto": "자동 승인"}.get(a.get("by"), "승인")
+    line = f"승인된 보류 로트: {len(state.get('approved_lots', []))}개 ({who})"
+    if a.get("action") == "modify":
+        line += f", 추가 {len(a['add'])}개, 제외 {len(a['remove'])}개"
+    lines = [line]
+    if a.get("note"):
+        lines.append(f"승인 메모: {a['note']}")
+    return lines
+
+
+def final_containment(kit: Toolkit, approved_lots: list[str], cited: list[str]) -> dict:
+    """최종 보류 = 승인 목록 + 인용한 contain 결과의 로트. 로트 ID는 코드가 정하므로 LLM이 지어낼 수 없다.
+
+    - 저장소에 있는 contain 결과만 로트를 더한다(added_from). 다른 도구 결과는 근거일 뿐 로트를 더하지 않는다.
+    - 저장소에 없는 인용은 ignored_cited에 남긴다. 지어낸 ID이거나, 다른 워커가 만든 결과다. 검증은 #59.
+    """
+    added_from, ignored, lots = [], [], set(approved_lots)
+    for rid in dict.fromkeys(cited):  # 순서를 지키며 중복 제거
+        if rid not in kit.store:
+            ignored.append(rid)
+        elif kit.store.get(rid).tool == "contain":
+            added_from.append(rid)
+            lots |= set(kit.store.get(rid).summary["lots"])
+    final = sorted(lots)
+    return {"final_lots": final, "added_lots": sorted(set(final) - set(approved_lots)),
+            "added_from": added_from, "ignored_cited": ignored}
 
 
 # ---------------------------------------------------------------------- 그래프
@@ -260,7 +293,10 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), che
                 "tool_calls": n, "stopped_by_cap": n >= cap}
 
     def report(state: InvestigationState) -> dict:
-        instruction = {"type": "text", "text": REPORT_PROMPT.format(n_approved=len(state["approved_lots"]))}
+        a = state.get("approval") or {}
+        approved_by = {"human": "사람 승인", "auto": "자동 승인"}.get(a.get("by"), "승인")
+        instruction = {"type": "text", "text": REPORT_PROMPT.format(n_approved=len(state["approved_lots"]),
+                                                                     approved_by=approved_by)}
         messages = list(state["messages"])
         last = messages[-1]
         if last["role"] == "user":  # 도구 결과 뒤라면 같은 사용자 메시지에 붙인다
@@ -272,8 +308,10 @@ def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig(), che
         uses = [u for u in _tool_uses({"content": resp["content"]}) if u["name"] == REPORT_TOOL]
         if not uses:
             raise RuntimeError(f"보고서 응답에 {REPORT_TOOL} 호출이 없음")
+        report_input = uses[0]["input"]
+        cited = (report_input.get("containment") or {}).get("cited") or []
         return {"messages": messages + [{"role": "assistant", "content": resp["content"]}],
-                "report": uses[0]["input"]}
+                "report": report_input, "containment": final_containment(kit, state["approved_lots"], cited)}
 
     def verify(state: InvestigationState) -> dict:
         return {"verified": True}  # 검증은 #59

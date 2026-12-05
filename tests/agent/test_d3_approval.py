@@ -8,11 +8,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from fabtrace.agent.graph import (AgentConfig, Investigation, apply_decision, build_graph, check_decision,
-                                  recursion_limit)
+                                  final_containment, recursion_limit)
 from fabtrace.agent.tools import Toolkit
 
 PROPOSED = ["L-0003", "L-0004", "L-0005"]
 KNOWN = {f"L-{i:04d}" for i in range(1, 11)}
+REPORT_BASE = {"summary": "s", "causes": [], "cause_undetermined": True, "next_actions": []}
 
 
 @pytest.fixture
@@ -161,3 +162,53 @@ def test_other_worker_resumes_with_shared_checkpointer(s1_run, genealogy, fab, s
     assert p["commonality_id"] not in kit2.store
     again = kit2.call("commonality", pattern=p["pattern"], window=p["window"])
     assert again["result_id"] == p["commonality_id"]
+
+
+# ---------------------------------------------------------------------- 최종 보류 목록
+def test_final_lots_equal_approved_or_modified_lots(kit, scripted, no_api):
+    """승인하면 제안 목록, 수정하면 수정 목록이 보고서의 최종 보류 목록이다 (#58 완료 기준)."""
+    approved = Investigation(kit, scripted(scripted.text("끝")))
+    approved.start()
+    out = approved.resume({"action": "approve"})
+    assert out["containment"]["final_lots"] == out["proposed_lots"] and out["containment"]["added_lots"] == []
+
+    modified = Investigation(kit, scripted(scripted.text("끝")))
+    proposed = modified.start()["proposed_lots"]
+    extra = sorted(set(kit.genealogy["lot_id"]) - set(proposed))[:2]
+    out = modified.resume({"action": "modify", "add": extra, "remove": proposed[:1]})
+    assert out["containment"]["final_lots"] == sorted(set(proposed[1:]) | set(extra)) == out["approved_lots"]
+
+
+def test_cited_contain_result_adds_lots(kit, scripted, no_api):
+    """D4에서 부른 contain 결과를 보고서가 인용하면 그 로트가 승인 목록에 더해진다."""
+    args = {"unit": "ETCH-03", "pattern": "Edge-Ring", "window": [10, 20]}
+    llm = scripted()
+    llm.responses = [llm.call(("contain", args)), scripted.text("설비 전체를 보류한다.")]
+    inv = Investigation(kit, llm, AgentConfig(auto_approve=True))
+
+    def report(req):  # D4 도구 결과에서 contain 결과 ID를 읽어 인용한다
+        rid = json.loads(req["messages"][2]["content"][0]["content"])["result_id"]
+        return REPORT_BASE | {"containment": {"statement": "설비 전체", "cited": [rid, "contain:ffffff"]}}
+    llm.report = report
+    out = inv.start()
+    c = out["containment"]
+    tool_lots = set(kit.store.get(c["added_from"][0]).summary["lots"])
+    assert set(c["final_lots"]) == set(out["approved_lots"]) | tool_lots
+    assert c["added_lots"] == sorted(tool_lots - set(out["approved_lots"])) and c["added_lots"]
+    assert c["ignored_cited"] == ["contain:ffffff"]
+
+
+def test_final_containment_ignores_non_contain_and_unknown(kit):
+    c = kit.call("commonality", pattern="Edge-Ring", window=[13, 18])
+    out = final_containment(kit, ["L-0001"], [c["result_id"], "monitor:abcdef", c["result_id"]])
+    assert out == {"final_lots": ["L-0001"], "added_lots": [], "added_from": [], "ignored_cited": ["monitor:abcdef"]}
+
+
+def test_brief_and_report_prompt_show_human_decision(kit, scripted, no_api):
+    llm = scripted(scripted.text("끝"))
+    inv = Investigation(kit, llm)
+    proposed = inv.start()["proposed_lots"]
+    inv.resume({"action": "modify", "remove": proposed[:1], "note": "재검사 완료"})
+    brief = llm.requests[0]["messages"][0]["content"]
+    assert "(사람 승인), 추가 0개, 제외 1개" in brief and "승인 메모: 재검사 완료" in brief
+    assert "사람 승인" in llm.requests[-1]["messages"][-1]["content"][-1]["text"]
