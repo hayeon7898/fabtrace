@@ -4,8 +4,8 @@ import sys
 
 import pytest
 
-from fabtrace.agent.graph import (CAP_MESSAGE, REPORT_SPEC, REPORT_TOOL, AgentConfig, build_graph,
-                                  describe_problem, propose_containment, recursion_limit, run_investigation)
+from fabtrace.agent.graph import (CAP_MESSAGE, REPORT_SPEC, REPORT_TOOL, AgentConfig, describe_problem,
+                                  propose_containment, run_investigation)
 from fabtrace.agent.tools import TOOL_SPECS, Toolkit
 from fabtrace.agent.trace import Tracer
 
@@ -68,7 +68,7 @@ def no_api(monkeypatch):
 
 
 def run(kit, llm, config=AgentConfig()):
-    return build_graph(kit, llm, config).invoke({}, config={"recursion_limit": recursion_limit(config)})
+    return run_investigation(kit, llm, config)
 
 
 def _results(message):
