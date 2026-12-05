@@ -1,9 +1,13 @@
 import inspect
+import json
+import sys
 
 import pytest
 
-from fabtrace.agent.graph import AgentConfig, describe_problem, propose_containment
+from fabtrace.agent.graph import (CAP_MESSAGE, AgentConfig, build_graph, describe_problem, propose_containment,
+                                  recursion_limit)
 from fabtrace.agent.tools import TOOL_SPECS, Toolkit
+from fabtrace.agent.trace import Tracer
 
 
 @pytest.mark.parametrize("spec", TOOL_SPECS, ids=lambda s: s["name"])
@@ -51,3 +55,87 @@ def test_d3_without_significant_unit_holds_nothing(kit):
     d3 = propose_containment(kit, [{"pattern": "Loc", "window": [1, 3]}])
     (entry,) = d3["proposal"]
     assert entry["unit"] is None and entry["lots"] == [] and d3["proposed_lots"] == []
+
+
+# ---------------------------------------------------------------------- D4 반복
+EDGE = {"pattern": "Edge-Ring", "window": [13, 18]}
+
+
+@pytest.fixture
+def no_api(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+
+
+def run(kit, llm, config=AgentConfig()):
+    return build_graph(kit, llm, config).invoke({}, config={"recursion_limit": recursion_limit(config)})
+
+
+def _results(message):
+    return [b for b in message["content"] if b["type"] == "tool_result"]
+
+
+def test_d4_ends_when_agent_stops_calling_tools(kit, scripted, no_api):
+    llm = scripted(scripted.text("첫 분석으로 충분하다."))
+    out = run(kit, llm)
+    assert out["tool_calls"] == 0 and not out["stopped_by_cap"] and out["verified"]
+    assert out["approved_lots"] == out["proposed_lots"] and out["proposed_lots"]
+    assert [m["role"] for m in out["messages"]] == ["user", "assistant"]
+    first = llm.requests[0]
+    assert first["tools"] == TOOL_SPECS and "최대 12번" in first["system"]
+    assert "[D2 문제 기술]" in first["messages"][0]["content"] and out["monitor_id"] in first["messages"][0]["content"]
+
+
+def test_d4_loops_until_cap_then_reports(kit, scripted, no_api):
+    llm = scripted()
+    llm.responses = [lambda req: llm.call(("commonality", EDGE | {"unit": "tool"}))]
+    out = run(kit, llm, AgentConfig(max_tool_calls=3))
+    assert out["tool_calls"] == 3 and out["stopped_by_cap"]
+    assert len(llm.requests) == 3  # 상한에 닿으면 에이전트를 다시 부르지 않는다
+    roles = [m["role"] for m in out["messages"]]
+    assert roles == ["user"] + ["assistant", "user"] * 3
+    for m in out["messages"][2::2]:
+        (r,) = _results(m)
+        assert not r.get("is_error") and json.loads(r["content"])["unit"] == "tool"
+
+
+def test_calls_beyond_cap_in_one_turn_get_error_results(kit, scripted, no_api):
+    llm = scripted()
+    llm.responses = [llm.call(("monitor", {}), ("trace_lot", {"lot_id": "L-0001"}), ("monitor", {"chamber": True}))]
+    out = run(kit, llm, AgentConfig(max_tool_calls=2))
+    results = _results(out["messages"][-1])
+    assert len(results) == 3  # 모든 tool_use에 결과가 있다
+    assert results[2]["is_error"] and results[2]["content"] == CAP_MESSAGE.format(max_tool_calls=2)
+    assert out["tool_calls"] == 2 and out["stopped_by_cap"]
+
+
+def test_bad_tool_args_return_error_and_agent_continues(kit, scripted, no_api):
+    llm = scripted()
+    llm.responses = [llm.call(("commonality", {"pattern": "Edge-Rng", "window": [13, 18]})),
+                     llm.call(("commonality", EDGE)),
+                     scripted.text("ETCH 챔버가 원인 후보다.")]
+    out = run(kit, llm)
+    bad, good = _results(out["messages"][2]), _results(out["messages"][4])
+    assert bad[0]["is_error"] and "알 수 없는 패턴" in bad[0]["content"]
+    assert not good[0].get("is_error") and "result_id" in json.loads(good[0]["content"])
+    assert out["tool_calls"] == 2 and not out["stopped_by_cap"]
+    assert llm.requests[1]["messages"][-1]["content"][0]["is_error"]  # 에이전트가 오류를 봤다
+
+
+def test_unknown_tool_name_is_an_error_result(kit, scripted, no_api):
+    llm = scripted()
+    llm.responses = [llm.call(("delete_lots", {})), scripted.text("끝")]
+    out = run(kit, llm)
+    (r,) = _results(out["messages"][2])
+    assert r["is_error"] and "알 수 없는 도구" in r["content"]
+
+
+def test_trace_has_d2_d3_and_d4_tool_calls(s1_run, genealogy, fab, scripted, no_api):
+    tracer = Tracer()
+    kit = Toolkit(s1_run[2], genealogy, fab.start_date, tracer=tracer)
+    llm = scripted()
+    llm.responses = [llm.call(("exposure", {"unit": "ETCH-03/B"} | EDGE)), scripted.text("끝")]
+    out = run(kit, llm)
+    n_d3 = sum(1 + (p["unit"] is not None) for p in out["proposal"])
+    assert tracer.count("tool") == 1 + n_d3 + out["tool_calls"]
+    assert tracer.events[0]["tool"] == "monitor"

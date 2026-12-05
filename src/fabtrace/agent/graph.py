@@ -11,12 +11,29 @@
 - D3 승인(#58)과 검증(#59)은 아직 통과 노드다. harness, cases 설정은 #59, #61에서 쓴다.
 """
 
+import json
 from dataclasses import asdict, dataclass
-from typing import TypedDict
+from typing import Protocol, TypedDict
 
-from fabtrace.agent.tools import Toolkit
+from langgraph.graph import END, START, StateGraph
+
+from fabtrace.agent.tools import TOOL_SPECS, Toolkit
 
 DEFAULT_MAX_TOOL_CALLS = 12
+
+SYSTEM_PROMPT = """너는 반도체 팹의 품질 엔지니어(QE)로 8D 조사의 D4(원인 조사)를 맡는다.
+- 계산하지 않는다. 숫자는 도구 결과에서만 가져온다.
+- 도구 결과마다 result_id가 있다. 근거를 말할 때 result_id를 함께 적는다.
+- 원인은 하나가 아닐 수 있다. 설비 전체가 원인일 수도, 원인이 없을 수도 있다.
+- 첫 분석 결과를 보고 다음에 무엇을 확인할지 고른다. 충분히 확인했으면 도구를 더 부르지 말고 결론을 짧게 말한다.
+- 도구는 최대 {max_tool_calls}번 부를 수 있다."""
+
+CAP_MESSAGE = "도구 호출 상한({max_tool_calls}번)에 닿아 실행하지 않았다."
+
+
+class LLM(Protocol):
+    def create(self, messages: list[dict], system: str | None = None, tools: list[dict] | None = None,
+               max_tokens: int | None = None, tool_choice: dict | None = None) -> dict: ...
 
 
 @dataclass(frozen=True)
@@ -84,3 +101,96 @@ def propose_containment(kit: Toolkit, excursions: list[dict]) -> dict:
             lots |= set(k["lots"])
         proposal.append(entry)
     return {"proposal": proposal, "proposed_lots": sorted(lots)}
+
+
+def d4_brief(state: InvestigationState) -> str:
+    """D4를 시작할 때 에이전트에게 주는 첫 메시지: D2 문제 기술과 D3 제안."""
+    lines = ["[D2 문제 기술]", state["problem"], "", "[D3 임시 격리 제안]"]
+    if not state["proposal"]:
+        lines.append("이상 구간이 없어 제안한 보류가 없다.")
+    for p in state["proposal"]:
+        s, e = p["window"]
+        if p["unit"] is None:
+            lines.append(f"- {p['pattern']} {s}~{e}일: 유의한 챔버 없음 ({p['commonality_id']}). 보류 없음.")
+        else:
+            lines.append(f"- {p['pattern']} {s}~{e}일: 원인 후보 {p['unit']} ({p['commonality_id']}), "
+                         f"보류 로트 {len(p['lots'])}개 ({p['contain_id']})")
+    lines += [f"승인된 보류 로트: {len(state.get('approved_lots', []))}개", "",
+              "D4 원인 조사를 시작하라. 첫 분석 결과가 충분한지 보고, 필요하면 다른 단위, 다른 구간, "
+              "제외 분석, 노출 기간, 로트 이력을 확인하라."]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------- 그래프
+def _tool_uses(message: dict) -> list[dict]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    return [b for b in content if b.get("type") == "tool_use"]
+
+
+def build_graph(kit: Toolkit, llm: LLM, config: AgentConfig = AgentConfig()):
+    cap = config.max_tool_calls
+    system = SYSTEM_PROMPT.format(max_tool_calls=cap)
+
+    def d2(state: InvestigationState) -> dict:
+        return describe_problem(kit) | {"config": config.to_dict(), "tool_calls": 0, "stopped_by_cap": False}
+
+    def d3_propose(state: InvestigationState) -> dict:
+        return propose_containment(kit, state["excursions"])
+
+    def d3_approve(state: InvestigationState) -> dict:
+        return {"approved_lots": state["proposed_lots"]}  # 사람 확인은 #58
+
+    def agent(state: InvestigationState) -> dict:
+        messages = state.get("messages") or [{"role": "user", "content": d4_brief(state)}]
+        resp = llm.create(messages, system=system, tools=TOOL_SPECS, max_tokens=config.max_tokens)
+        return {"messages": messages + [{"role": "assistant", "content": resp["content"]}]}
+
+    def tools(state: InvestigationState) -> dict:
+        n, results = state["tool_calls"], []
+        for use in _tool_uses(state["messages"][-1]):
+            result = {"type": "tool_result", "tool_use_id": use["id"]}
+            if n >= cap:
+                result |= {"content": CAP_MESSAGE.format(max_tool_calls=cap), "is_error": True}
+            else:
+                n += 1
+                try:
+                    out = kit.call(use["name"], **(use.get("input") or {}))
+                    result["content"] = json.dumps(out, ensure_ascii=False)
+                except Exception as e:  # 잘못된 호출은 에이전트가 고칠 수 있게 돌려준다
+                    result |= {"content": f"{type(e).__name__}: {e}", "is_error": True}
+            results.append(result)
+        return {"messages": state["messages"] + [{"role": "user", "content": results}],
+                "tool_calls": n, "stopped_by_cap": n >= cap}
+
+    def report(state: InvestigationState) -> dict:
+        return {}  # 보고서 작성은 다음 단계
+
+    def verify(state: InvestigationState) -> dict:
+        return {"verified": True}  # 검증은 #59
+
+    def after_agent(state: InvestigationState) -> str:
+        return "tools" if _tool_uses(state["messages"][-1]) else "report"
+
+    def after_tools(state: InvestigationState) -> str:
+        return "report" if state["tool_calls"] >= cap else "agent"
+
+    g = StateGraph(InvestigationState)
+    for name, fn in [("d2", d2), ("d3_propose", d3_propose), ("d3_approve", d3_approve), ("agent", agent),
+                     ("tools", tools), ("report", report), ("verify", verify)]:
+        g.add_node(name, fn)
+    g.add_edge(START, "d2")
+    g.add_edge("d2", "d3_propose")
+    g.add_edge("d3_propose", "d3_approve")
+    g.add_edge("d3_approve", "agent")
+    g.add_conditional_edges("agent", after_agent, ["tools", "report"])
+    g.add_conditional_edges("tools", after_tools, ["agent", "report"])
+    g.add_edge("report", "verify")
+    g.add_edge("verify", END)
+    return g.compile()
+
+
+def recursion_limit(config: AgentConfig) -> int:
+    """그래프 단계 상한. D4는 도구 호출 한 번에 에이전트와 도구 두 단계를 쓴다."""
+    return 2 * config.max_tool_calls + 20
