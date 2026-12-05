@@ -168,3 +168,14 @@ def test_request_matches_real_sdk_signature():
     from fabtrace.agent.llm import REQUEST_FIELDS
     params = inspect.signature(anthropic.Anthropic(api_key="x").messages.create).parameters
     assert set(REQUEST_FIELDS) <= set(params)
+
+
+def test_tool_choice_is_sent_and_part_of_key():
+    sdk = FakeSDK()
+    client = LLMClient("live", model=MODEL, sdk=sdk)
+    choice = {"type": "tool", "name": "commonality"}
+    client.create([{"role": "user", "content": "x"}], tools=TOOLS, tool_choice=choice)
+    assert sdk.requests[0]["tool_choice"] == choice
+    a = build_request(MODEL, [{"role": "user", "content": "x"}], tools=TOOLS)
+    b = build_request(MODEL, [{"role": "user", "content": "x"}], tools=TOOLS, tool_choice=choice)
+    assert request_key(a) != request_key(b) and "tool_choice" not in a

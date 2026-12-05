@@ -296,6 +296,47 @@ class Toolkit:
         return self.store.get(rid).to_json()
 
 
+_WINDOW = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+           "description": "팹 아웃 날짜 구간 [시작, 끝], 양 끝 포함"}
+_PATTERN = {"type": "string", "enum": list(DEFECT_PATTERNS), "description": "불량 패턴"}
+_UNIT_NAME = {"type": "string", "description": "챔버(예: ETCH-03/B) 또는 설비(예: ETCH-03) 이름"}
+
+# Anthropic API 도구 정의. 인자 이름과 기본값은 Toolkit 메서드와 같아야 한다 (tests/agent/test_graph.py).
+TOOL_SPECS: list[dict] = [
+    {"name": "monitor",
+     "description": "공장 전체 p 관리도의 이상 구간을 패턴별로 찾는다. chamber=true이면 챔버별 감시 알림도 붙인다. "
+                    "알림은 거르지 않으므로 alarm_days가 min_alarm_days 이상인지 직접 본다.",
+     "input_schema": {"type": "object", "properties": {
+         "patterns": {"type": "array", "items": _PATTERN, "description": "볼 패턴. 없으면 전부"},
+         "chamber": {"type": "boolean", "description": "챔버 감시 알림을 붙일지. 기본 false"}}}},
+    {"name": "commonality",
+     "description": "구간의 불량 웨이퍼가 공통으로 거친 단위를 찾는다(lift, Fisher 검정, BH 보정). q < 0.05가 유의하다. "
+                    "unit=tool이면 설비 단위로 본다. exclude의 챔버나 설비를 지난 웨이퍼를 빼고 다시 보면 "
+                    "첫 원인에 가려진 두 번째 원인을 찾을 수 있다.",
+     "input_schema": {"type": "object", "properties": {
+         "pattern": _PATTERN, "window": _WINDOW,
+         "unit": {"type": "string", "enum": list(UNITS), "description": "분석 단위. 기본 chamber"},
+         "exclude": {"type": "array", "items": _UNIT_NAME, "description": "뺄 챔버나 설비"},
+         "top_k": {"type": "integer", "minimum": 1, "description": f"돌려줄 순위 수. 기본 {DEFAULT_TOP_K}"}},
+         "required": ["pattern", "window"]}},
+    {"name": "exposure",
+     "description": "원인 후보의 노출 기간을 추정한다. 설비를 주면 그 설비의 챔버마다 구한다. 여유 시간은 더하지 않는다.",
+     "input_schema": {"type": "object", "properties": {"unit": _UNIT_NAME, "pattern": _PATTERN, "window": _WINDOW},
+                      "required": ["unit", "pattern", "window"]}},
+    {"name": "contain",
+     "description": "원인 후보를 지난 로트 중 출하를 보류할 로트를 구한다. 설비를 주면 챔버마다 구해 합친다.",
+     "input_schema": {"type": "object", "properties": {
+         "unit": _UNIT_NAME, "pattern": _PATTERN, "window": _WINDOW,
+         "method": {"type": "string", "enum": list(CONTAIN_METHODS),
+                    "description": "baseline은 구간 웨이퍼가 지난 시각, exposure는 챔버 관리도로 다시 잡은 노출 기간. 기본 exposure"},
+         "buffer_hours": {"type": "number", "minimum": 0, "description": "노출 기간 앞뒤 여유 시간. 기본 24"}},
+         "required": ["unit", "pattern", "window"]}},
+    {"name": "trace_lot",
+     "description": "로트 하나의 단계별 설비, 챔버, 시각과 예측 패턴별 웨이퍼 수를 본다.",
+     "input_schema": {"type": "object", "properties": {"lot_id": {"type": "string"}}, "required": ["lot_id"]}},
+]
+
+
 def _patterns(patterns: list[str] | None) -> list[str]:
     if patterns is None:
         return list(DEFECT_PATTERNS)

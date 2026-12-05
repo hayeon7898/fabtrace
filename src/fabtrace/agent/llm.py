@@ -4,7 +4,7 @@
   - live: 실제 API를 부른다.
   - record: 실제 API를 부르고, 요청과 응답을 재생 기록(Cassette)에 쓴다.
   - replay: API를 부르지 않고 재생 기록에서 응답을 찾는다. anthropic 패키지도 불러오지 않는다.
-- 재생 키: 요청 전체(모델, 시스템 프롬프트, 메시지, 도구 정의, 최대 토큰)의 해시다. 요청이 조금이라도
+- 재생 키: 요청 전체(모델, 시스템 프롬프트, 메시지, 도구 정의, 도구 선택, 최대 토큰)의 해시다. 요청이 조금이라도
   바뀌면 기록에 없는 요청이 되어 예외를 낸다. 호출 순서로 찾으면 요청이 바뀌어도 옛 응답을 조용히
   돌려주므로, "같은 입력이면 같은 보고서"를 CI에서 확인하는 의미가 없어진다.
 - 기록에 없는 요청이면 몇 번째 호출인지, 기록에서 가장 비슷한 요청과 어느 필드가 다른지 알려 준다.
@@ -27,7 +27,7 @@ from fabtrace.agent.trace import Tracer
 MODES = ("live", "record", "replay")
 MODEL_ENV = "FABTRACE_LLM_MODEL"
 DEFAULT_MAX_TOKENS = 2048
-REQUEST_FIELDS = ("model", "system", "messages", "tools", "max_tokens")
+REQUEST_FIELDS = ("model", "system", "messages", "tools", "tool_choice", "max_tokens")
 KEY_HEX = 16
 CASSETTE_VERSION = 1
 
@@ -45,10 +45,10 @@ def _drop_none(x):
 
 
 def build_request(model: str, messages: list[dict], system: str | None = None, tools: list[dict] | None = None,
-                  max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
+                  max_tokens: int = DEFAULT_MAX_TOKENS, tool_choice: dict | None = None) -> dict:
     """API에 보낼 요청. 값이 None인 필드는 뺀다. JSON을 한 번 거쳐 튜플과 리스트를 같게 만든다."""
     req = {"model": model, "system": system, "messages": messages, "tools": tools or None,
-           "max_tokens": max_tokens}
+           "tool_choice": tool_choice, "max_tokens": max_tokens}
     return json.loads(json.dumps(_drop_none(req), ensure_ascii=False))
 
 
@@ -143,8 +143,9 @@ class LLMClient:
         self.calls = 0
 
     def create(self, messages: list[dict], system: str | None = None, tools: list[dict] | None = None,
-               max_tokens: int | None = None) -> dict:
-        req = build_request(self.model, messages, system, tools, max_tokens or self.max_tokens)
+               max_tokens: int | None = None, tool_choice: dict | None = None) -> dict:
+        """tool_choice 예: {"type": "tool", "name": "submit_report"}는 그 도구를 반드시 부르게 한다."""
+        req = build_request(self.model, messages, system, tools, max_tokens or self.max_tokens, tool_choice)
         key = request_key(req)
         index, self.calls = self.calls, self.calls + 1
         start = time.perf_counter()
